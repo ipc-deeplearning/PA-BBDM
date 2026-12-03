@@ -16,11 +16,6 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
-# ── BBDM base modules (from original BBDM codebase) ──
-_PA_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_BBDM_ROOT = os.path.join(os.path.dirname(_PA_ROOT), 'BBDM', 'BBDM-main', 'BBDM-main')
-if _BBDM_ROOT not in sys.path:
-    sys.path.insert(0, _BBDM_ROOT)
 from model.BrownianBridge.base.modules.diffusionmodules.openaimodel import UNetModel
 
 from pabbdm.pa_encoder import PolarizationEncoder
@@ -43,6 +38,7 @@ def get_model_config():
     cfg.BB.params.num_timesteps = 1000
     cfg.BB.params.eta = 1.0
     cfg.BB.params.max_var = 1.0
+    cfg.BB.params.normalize_polar_context = True
 
     # UNet
     cfg.BB.params.UNetParams = Namespace()
@@ -51,7 +47,8 @@ def get_model_config():
     cfg.BB.params.UNetParams.model_channels = 64
     cfg.BB.params.UNetParams.out_channels = 3
     cfg.BB.params.UNetParams.num_res_blocks = 2
-    cfg.BB.params.UNetParams.attention_resolutions = (32,)
+    # UNet expects downsample factors: 256 / 8 = 32 pixels.
+    cfg.BB.params.UNetParams.attention_resolutions = (8,)
     cfg.BB.params.UNetParams.channel_mult = (1, 2, 4, 8)
     cfg.BB.params.UNetParams.conv_resample = True
     cfg.BB.params.UNetParams.dims = 2
@@ -108,7 +105,8 @@ class PABBDM(nn.Module):
         # ── Polarization context encoder ──
         ctx_dim = getattr(mp.UNetParams, 'context_dim', None) or 512
         self.polar_encoder = PolarizationEncoder(
-            in_channels=cond_in, context_dim=ctx_dim, target_res=32)
+            in_channels=cond_in, context_dim=ctx_dim, target_res=32,
+            normalize_input=getattr(mp, 'normalize_polar_context', True))
 
     # ═══════════════════════════════════════════
     # Schedule
@@ -195,10 +193,10 @@ class PABBDM(nn.Module):
         if self.steps[i] == 0:
             return x0_recon, x0_recon
         n_t = torch.full((b,), self.steps[i + 1], device=device, dtype=torch.long)
-        m_t = self.m_t[t].to(device).view(1, 1, 1, 1)
-        m_nt = self.m_t[n_t].to(device).view(1, 1, 1, 1)
-        var_t = self.variance_t[t].to(device).view(1, 1, 1, 1)
-        var_nt = self.variance_t[n_t].to(device).view(1, 1, 1, 1)
+        m_t = self.m_t[t].to(device).view(-1, 1, 1, 1)
+        m_nt = self.m_t[n_t].to(device).view(-1, 1, 1, 1)
+        var_t = self.variance_t[t].to(device).view(-1, 1, 1, 1)
+        var_nt = self.variance_t[n_t].to(device).view(-1, 1, 1, 1)
         sigma2_t = (var_t - var_nt * (1. - m_t) ** 2 / (1. - m_nt) ** 2) * var_nt / var_t
         sigma_t = torch.sqrt(sigma2_t) * self.eta
         noise = torch.randn_like(x_t)

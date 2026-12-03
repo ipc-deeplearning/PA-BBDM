@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn, einsum
 from einops import rearrange, repeat
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from model.BrownianBridge.base.modules.diffusionmodules.util import checkpoint
 
@@ -167,37 +168,56 @@ class CrossAttention(nn.Module):
             nn.Linear(inner_dim, query_dim),
             nn.Dropout(dropout)
         )
+        self.capture_attention = False
+        self.capture_query_indices = None
+        self.last_attention = None
 
     def forward(self, x, context=None, mask=None):
-        h = self.heads
-
-        q = self.to_q(x)
-        if context is not None:
-            context = rearrange(context, 'b c h w -> b (h w) c')
+        if x.ndim != 3:
+            raise ValueError(f"Queries must be BNC, got {tuple(x.shape)}")
         context = default(context, x)
-        k = self.to_k(context)
-        v = self.to_v(context)
-
-        q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> (b h) n d', h=h), (q, k, v))
-
-        sim = einsum('b i d, b j d -> b i j', q, k) * self.scale
-
-        if exists(mask):
-            mask = rearrange(mask, 'b ... -> b (...)')
-            max_neg_value = -torch.finfo(sim.dtype).max
-            mask = repeat(mask, 'b j -> (b h) () j', h=h)
-            sim.masked_fill_(~mask, max_neg_value)
-
-        # attention, what we cannot get enough of
-        attn = sim.softmax(dim=-1)
-
-        out = einsum('b i j, b j d -> b i d', attn, v)
-        out = rearrange(out, '(b h) n d -> b n (h d)', h=h)
+        context_shape = tuple(context.shape)
+        if context.ndim == 4:
+            context = rearrange(context, 'b c h w -> b (h w) c')
+        elif context.ndim != 3:
+            raise ValueError(f"Context must be BCHW or BNC, got {context_shape}")
+        if context.shape[0] != x.shape[0]:
+            raise ValueError("Query/context batch sizes differ")
+        q, k, v = [rearrange(t, 'b n (h d) -> b h n d', h=self.heads)
+                   for t in (self.to_q(x), self.to_k(context), self.to_v(context))]
+        attn_mask = None
+        if mask is not None:
+            mask = mask.reshape(x.shape[0], -1).bool()
+            if mask.shape[1] != context.shape[1] or not mask.any(dim=-1).all():
+                raise ValueError("Mask must match key tokens and retain at least one key per sample")
+            attn_mask = mask[:, None, None, :]
+        # Fused SDPA computes the same scaled QK softmax and avoids allocating
+        # the full attention matrix during ordinary training.
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+        if self.capture_attention:
+            n = q.shape[2]
+            side = math.isqrt(n)
+            indices = self.capture_query_indices
+            if indices is None:
+                indices = ([y * side + z for y, z in
+                            [(side//4, side//4), (side//4, 3*side//4),
+                             (side//2, side//2), (3*side//4, side//4), (3*side//4, 3*side//4)]]
+                           if side * side == n else [0, n//2, n-1])
+            scores = torch.matmul(q[:, :, indices].float(), k.float().transpose(-1, -2)) * self.scale
+            if attn_mask is not None:
+                scores = scores.masked_fill(~attn_mask, float('-inf'))
+            self.last_attention = scores.softmax(-1).detach().cpu()
+            self.last_query_indices = list(indices)
+            self.last_context_shape = context_shape
+            self.last_query_tokens = n
+            self.last_key_tokens = k.shape[2]
+            self.last_output_finite = bool(torch.isfinite(out).all())
+        out = rearrange(out, 'b h n d -> b n (h d)')
         return self.to_out(out)
 
 
 class BasicTransformerBlock(nn.Module):
-    def __init__(self, dim, n_heads, d_head, dropout=0., context_dim=None, gated_ff=True, checkpoint=True):
+    def __init__(self, dim, n_heads, d_head, dropout=0., context_dim=None, gated_ff=True, checkpoint=False):
         super().__init__()
         self.attn1 = CrossAttention(query_dim=dim, heads=n_heads, dim_head=d_head, dropout=dropout)  # is a self-attention
         self.ff = FeedForward(dim, dropout=dropout, glu=gated_ff)
@@ -209,7 +229,9 @@ class BasicTransformerBlock(nn.Module):
         self.checkpoint = checkpoint
 
     def forward(self, x, context=None):
-        return checkpoint(self._forward, (x, context), self.parameters(), self.checkpoint)
+        if self.checkpoint and torch.is_grad_enabled():
+            return torch_checkpoint(self._forward, x, context, use_reentrant=False)
+        return self._forward(x, context)
 
     def _forward(self, x, context=None):
         x = self.attn1(self.norm1(x)) + x

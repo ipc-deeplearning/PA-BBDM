@@ -1,195 +1,280 @@
-"""
-PA-BBDM Training Script.
-
-Usage:
-    python train.py                           # default settings
-    python train.py --epochs 100 --batch_size 8
-    python train.py --resume checkpoints/epoch_30.pth
-"""
-
-import os, sys, time, argparse
+"""Train BBDM and PA-BBDM variants on the frozen FOV128 dataset."""
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+import argparse
+import csv
+import hashlib
+import json
+import os
+import random
+import time
+import traceback
 from pathlib import Path
+
 import numpy as np
 import torch
-import torch.nn as nn
-from tqdm import tqdm
+from torch.utils.data import DataLoader
 
-# Ensure repo root and BBDM are on path
-_PROJ = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _PROJ)
-_BBDM = os.path.join(os.path.dirname(_PROJ), 'BBDM', 'BBDM-main', 'BBDM-main')
-sys.path.insert(0, _BBDM)
-
-from data_loader import create_dataloader
-from pabbdm.pa_bbdm import PABBDM, get_model_config
-from utils import save_single_image
 from ema import EMA
+from pabbdm.pa_paper import PaperPABBDM
+from bbdm_mm16 import BBDMMM16, get_model_config
+from fov128_dataset import FOV128Dataset
 
 
-def parse_args():
-    p = argparse.ArgumentParser()
-    p.add_argument('--dataroot', type=str, default='../dataset')
-    p.add_argument('--out_dir', type=str, default='./checkpoints')
-    p.add_argument('--batch_size', type=int, default=4)
-    p.add_argument('--lr', type=float, default=1e-4)
-    p.add_argument('--epochs', type=int, default=50)
-    p.add_argument('--save_every', type=int, default=10)
-    p.add_argument('--print_every', type=int, default=100)
-    p.add_argument('--val_every', type=int, default=10)
-    p.add_argument('--num_workers', type=int, default=4)
-    p.add_argument('--resume', type=str, default=None)
-    p.add_argument('--val_samples', type=int, default=4)
-    return p.parse_args()
+def dump(path, value):
+    path = Path(path)
+    temp = path.with_suffix(path.suffix + ".partial")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    temp.replace(path)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def create_diffusion_model(variant):
+    if variant == "bbdm":
+        model = BBDMMM16(get_model_config())
+    elif variant in ("pa", "bcam", "csam"):
+        model = PaperPABBDM(variant)
+    else:
+        raise ValueError(f"Unknown variant: {variant}")
+    return model
 
 
 def main():
-    opt = parse_args()
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f'Device: {device}')
-    print('PA-BBDM: Polarization-Aware Brownian Bridge Diffusion Model')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", choices=("pa", "bbdm", "bcam", "csam"), required=True,
+                        help="pa: PA-BBDM (Ours), bbdm: native BBDM, bcam: BCAM only, csam: CSAM only")
+    parser.add_argument("--scope", choices=("mouse_normal", "human_liver", "mixed"), default="mouse_normal")
+    parser.add_argument("--modality", choices=("mm16", "m11", "bf_rgb"), default="mm16")
+    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume", type=Path)
+    args = parser.parse_args()
 
-    # ── Data ──
-    train_loader = create_dataloader(opt.dataroot, phase='train',
-        batch_size=opt.batch_size, modulo=10, preprocess='none',
-        num_workers=opt.num_workers, pin_memory=True)
-    val_loader = create_dataloader(opt.dataroot, phase='val',
-        batch_size=1, modulo=10, preprocess='none',
-        num_workers=0, pin_memory=True)
-    print(f'Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}')
+    if args.epochs < 1 or args.batch_size < 1:
+        parser.error("epochs and batch size must be positive")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required for diffusion model training")
 
-    # ── Model ──
-    cfg = get_model_config()
-    model = PABBDM(cfg).to(device)
-    model.is_train = True
-    n = sum(p.numel() for p in model.parameters())
-    print(f'Model: {n/1e6:.2f}M params')
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    torch.set_num_threads(8)
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
 
-    # ── EMA ──
-    ema = EMA(ema_decay=0.995)
+    data_root = args.data_root.resolve()
+    train_dataset = FOV128Dataset(data_root, "train", args.scope, args.modality)
+    loader_kwargs = dict(
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=True,
+        num_workers=args.workers,
+        pin_memory=True,
+        persistent_workers=args.workers > 0,
+        generator=torch.Generator().manual_seed(args.seed),
+    )
+    if args.workers > 0:
+        loader_kwargs["prefetch_factor"] = 2
+
+    out = args.out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    run_started = time.time()
+
+    model = create_diffusion_model(args.variant).cuda().train()
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, betas=(0.9, 0.999))
+    ema = EMA(0.995)
     ema.register(model)
 
-    # ── Optimizer ──
-    optimizer = torch.optim.Adam(model.get_parameters(), lr=opt.lr,
-                                  weight_decay=0.0, betas=(0.9, 0.999))
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=0.5, patience=3000,
-        threshold=0.0001, cooldown=3000, min_lr=5e-7)
+    config = {
+        "model": "bbdm",
+        "variant": args.variant,
+        "scope": args.scope,
+        "input_modality": args.modality,
+        "direction": "MM16 -> registered HE RGB",
+        "data_root": str(data_root),
+        "train_patches": len(train_dataset),
+        "test_used_during_training": False,
+        "validation_split": None,
+        "batch_size": args.batch_size,
+        "epochs": args.epochs,
+        "workers": args.workers,
+        "optimizer": "Adam",
+        "lr": args.lr,
+        "betas": [0.9, 0.999],
+        "seed": args.seed,
+        "AMP": "bfloat16 autocast; FP32 parameters",
+        "EMA_decay": 0.995,
+        "gradient_clip_norm": 1.0,
+        "checkpoint_policy": "latest every 20000 updates and final; no validation-based selection",
+        "parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+    }
+    dump(out / "config.json", config)
+    loss_log = (out / "loss.jsonl").open("a", encoding="utf-8", buffering=1)
+    step, start_epoch, batch_in_epoch = 0, 0, 0
 
-    # ── Resume ──
-    start_epoch = 0
-    global_step = 0
-    if opt.resume and os.path.exists(opt.resume):
-        ckpt = torch.load(opt.resume, map_location=device)
-        model.load_state_dict(ckpt['model'], strict=True)
-        optimizer.load_state_dict(ckpt['optimizer'])
-        scheduler.load_state_dict(ckpt['scheduler'])
-        start_epoch = ckpt['epoch'] + 1
-        global_step = ckpt['step']
-        if 'ema_shadow' in ckpt:
-            ema.shadow = {k: v.to(device) for k, v in ckpt['ema_shadow'].items()}
-        print(f'Resumed from epoch {ckpt["epoch"]}')
+    def save_checkpoint(name):
+        target = out / name
+        temp = target.with_suffix(target.suffix + ".partial")
+        ckpt = {
+            "model_type": "bbdm",
+            "variant": args.variant,
+            "scope": args.scope,
+            "input_modality": args.modality,
+            "epoch": epoch,
+            "step": step,
+            "batch_in_epoch": batch_in_epoch,
+            "model": model.state_dict(),
+            "ema_shadow": ema.shadow,
+            "optimizer": optimizer.state_dict(),
+            "python_rng": random.getstate(),
+            "numpy_rng": np.random.get_state(),
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all(),
+            "config": config,
+        }
+        torch.save(ckpt, temp)
+        os.replace(temp, target)
 
-    # ── Output ──
-    out_dir = Path(opt.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    loss_log = out_dir / 'loss_log.txt'
+    if args.resume and args.resume.exists():
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        ema.shadow = {k: v.cuda() for k, v in ckpt["ema_shadow"].items()}
+        step, start_epoch, batch_in_epoch = ckpt["step"], ckpt["epoch"], ckpt["batch_in_epoch"]
+        random.setstate(ckpt["python_rng"])
+        np.random.set_state(ckpt["numpy_rng"])
+        torch.set_rng_state(ckpt["torch_rng"])
+        torch.cuda.set_rng_state_all(ckpt["cuda_rng"])
+        del ckpt
 
-    # ── Val samples ──
-    val_samples = []
-    val_iter = iter(val_loader)
-    for _ in range(opt.val_samples):
-        try:
-            b = next(val_iter)
-            val_samples.append({'A': b['A'].clone(), 'B': b['B'].clone()})
-        except StopIteration:
-            break
+    dump(out / "status.json", {
+        "state": "running",
+        "model": "bbdm",
+        "variant": args.variant,
+        "scope": args.scope,
+        "modality": args.modality,
+        "epoch": start_epoch,
+        "step": step,
+        "started_at": time.strftime("%Y-%m-%d %H:%M:%S")
+    })
 
-    loss_history = []
+    total_steps = args.epochs * (len(train_dataset) // args.batch_size)
 
-    for epoch in range(start_epoch, opt.epochs):
-        model.train()
-        epoch_loss = 0.0
-        epoch_batches = 0
-        epoch_start = time.time()
+    try:
+        for epoch in range(start_epoch, args.epochs):
+            generator = torch.Generator().manual_seed(args.seed + epoch)
+            loader_kwargs["generator"] = generator
+            loader = DataLoader(train_dataset, **loader_kwargs)
+            model.train()
+            for bi, batch in enumerate(loader):
+                if epoch == start_epoch and bi < batch_in_epoch:
+                    continue
+                mm = batch["A"].cuda(non_blocking=True)
+                he = batch["B"].cuda(non_blocking=True)
 
-        pbar = tqdm(train_loader, desc=f'Epoch {epoch+1}/{opt.epochs}')
-        for batch in pbar:
-            A = batch['A'].to(device)   # (B, 16, 256, 256)
-            B = batch['B'].to(device)   # (B, 3, 256, 256)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss, _ = model(x=he, y=mm)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite loss at step {step}: {loss.item()}")
 
-            optimizer.zero_grad()
-            loss, _ = model(B, A)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.get_parameters(), 1.0)
-            optimizer.step()
-
-            if global_step >= 30000 and global_step % 8 == 0:
+                loss.backward()
+                norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True))
+                optimizer.step()
                 ema.update(model)
 
-            epoch_loss += loss.item()
-            epoch_batches += 1
-            global_step += 1
-            scheduler.step(loss.item())
+                step += 1
+                batch_in_epoch = bi + 1
+                if step % 100 == 0:
+                    record = {
+                        "step": step,
+                        "epoch": epoch + 1,
+                        "loss": float(loss.detach()),
+                        "grad_norm": norm,
+                        "elapsed_s": round(time.time() - run_started, 1)
+                    }
+                    loss_log.write(json.dumps(record, allow_nan=False) + "\n")
+                    print(json.dumps(record, allow_nan=False), flush=True)
 
-            if epoch_batches % opt.print_every == 0:
-                pbar.set_postfix({
-                    'loss': f'{loss.item():.4f}',
-                    'avg': f'{epoch_loss/epoch_batches:.4f}',
-                    'lr': f'{optimizer.param_groups[0]["lr"]:.2e}',
-                })
+                if step % 1000 == 0:
+                    dump(out / "status.json", {
+                        "state": "running",
+                        "model": "bbdm",
+                        "variant": args.variant,
+                        "scope": args.scope,
+                        "modality": args.modality,
+                        "epoch": epoch + 1,
+                        "step": step,
+                        "total_steps": total_steps,
+                        "elapsed_s": round(time.time() - run_started, 1),
+                        "loss": float(loss.detach())
+                    })
 
-        avg_loss = epoch_loss / max(epoch_batches, 1)
-        elapsed = time.time() - epoch_start
-        loss_history.append(avg_loss)
+                if step and step % 20000 == 0:
+                    save_checkpoint("latest.pth")
 
-        with open(loss_log, 'a') as f:
-            f.write(f'epoch {epoch+1}: avg_loss={avg_loss:.6f}  time={elapsed:.0f}s\n')
-        print(f'Epoch {epoch+1}/{opt.epochs}  avg_loss={avg_loss:.6f}  '
-              f'time={elapsed:.0f}s  lr={optimizer.param_groups[0]["lr"]:.2e}')
+                if bi + 1 == len(loader):
+                    batch_in_epoch = 0
 
-        # ── Save ──
-        if (epoch + 1) % opt.save_every == 0 or epoch == 0:
-            ckpt_path = out_dir / f'epoch_{epoch+1}.pth'
-            torch.save({
-                'epoch': epoch, 'step': global_step,
-                'model': model.state_dict(),
-                'ema_shadow': ema.shadow,
-                'optimizer': optimizer.state_dict(),
-                'scheduler': scheduler.state_dict(),
-                'loss_history': loss_history,
-            }, str(ckpt_path))
-        torch.save({
-            'epoch': epoch, 'step': global_step,
-            'model': model.state_dict(),
-            'ema_shadow': ema.shadow,
-            'optimizer': optimizer.state_dict(),
-            'scheduler': scheduler.state_dict(),
-            'loss_history': loss_history,
-        }, str(out_dir / 'latest.pth'))
+            save_checkpoint("latest.pth")
+            if (epoch + 1) % 10 == 0:
+                save_checkpoint(f"epoch_{epoch + 1:03d}.pth")
 
-        # ── Val visualization ──
-        if (epoch + 1) % opt.val_every == 0:
-            model.eval()
-            ema.apply_shadow(model)
-            viz_dir = out_dir / 'viz' / f'epoch_{epoch+1:03d}'
-            viz_dir.mkdir(parents=True, exist_ok=True)
-            with torch.no_grad():
-                for i, s in enumerate(val_samples):
-                    A = s['A'].to(device)
-                    B = s['B']
-                    fake = model.sample(A, clip_denoised=True)
-                    save_single_image(A[0], str(viz_dir), f'sample{i}_input.png',
-                                      to_normal=True)
-                    save_single_image(fake[0].clamp(-1, 1), str(viz_dir),
-                                      f'sample{i}_fake.png', to_normal=True)
-                    save_single_image(B[0], str(viz_dir), f'sample{i}_real.png',
-                                      to_normal=True)
-            ema.restore(model)
-            model.train()
-            print(f'  Viz saved to {viz_dir}')
+            dump(out / "status.json", {
+                "state": "running",
+                "model": "bbdm",
+                "variant": args.variant,
+                "scope": args.scope,
+                "modality": args.modality,
+                "epoch": epoch + 1,
+                "total_epochs": args.epochs,
+                "step": step,
+                "elapsed_s": round(time.time() - run_started, 1)
+            })
 
-    print(f'\nTraining done. Loss: {[f"{l:.4f}" for l in loss_history]}')
+        save_checkpoint("final.pth")
+        dump(out / "status.json", {
+            "state": "complete",
+            "model": "bbdm",
+            "variant": args.variant,
+            "scope": args.scope,
+            "modality": args.modality,
+            "epoch": args.epochs,
+            "step": step,
+            "elapsed_s": round(time.time() - run_started, 1),
+            "checkpoint": str(out / "final.pth")
+        })
+    except BaseException as exc:
+        dump(out / "status.json", {
+            "state": "failed",
+            "model": "bbdm",
+            "variant": args.variant,
+            "scope": args.scope,
+            "modality": args.modality,
+            "epoch": epoch + 1,
+            "step": step,
+            "error": repr(exc),
+            "elapsed_s": round(time.time() - run_started, 1)
+        })
+        traceback.print_exc()
+        raise
+    finally:
+        loss_log.close()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

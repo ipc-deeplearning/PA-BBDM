@@ -718,7 +718,7 @@ class UNetModel(nn.Module):
         self.middle_block.apply(convert_module_to_f32)
         self.output_blocks.apply(convert_module_to_f32)
 
-    def forward(self, x, timesteps=None, context=None, y=None,**kwargs):
+    def forward(self, x, timesteps=None, context=None, y=None, cross_ctx=None, **kwargs):
         """
         Apply the model to an input batch.
         :param x: an [N x C x ...] Tensor of inputs.
@@ -741,16 +741,18 @@ class UNetModel(nn.Module):
         if self.condition_key != 'nocond':
             x = th.cat([x, context], dim=1)
 
+        # Concatenation uses raw MM; cross-attention uses its encoded context.
+        attention_context = cross_ctx if cross_ctx is not None else context
         h = x.type(self.dtype)
         for module in self.input_blocks:
-            h = module(h, emb, context)
+            h = module(h, emb, attention_context)
             hs.append(h)
-        h = self.middle_block(h, emb, context)
+        h = self.middle_block(h, emb, attention_context)
 
         for module in self.output_blocks:
             hspop = hs.pop()
             h = th.cat([h, hspop], dim=1)
-            h = module(h, emb, context)
+            h = module(h, emb, attention_context)
         h = h.type(x.dtype)
 
         if self.predict_codebook_ids:

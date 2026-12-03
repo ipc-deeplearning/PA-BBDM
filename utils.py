@@ -4,8 +4,6 @@ import torch.nn as nn
 from PIL import Image
 from datetime import datetime
 from torchvision.utils import make_grid, save_image
-from Register import Registers
-from datasets.custom import CustomSingleDataset, CustomAlignedDataset, CustomInpaintingDataset
 
 
 def remove_file(fpath):
@@ -58,6 +56,8 @@ def get_optimizer(optim_config, parameters):
 
 
 def get_dataset(data_config):
+    from Register import Registers
+    from datasets.custom import CustomSingleDataset, CustomAlignedDataset, CustomInpaintingDataset
     train_dataset = Registers.datasets[data_config.dataset_type](data_config.dataset_config, stage='train')
     val_dataset = Registers.datasets[data_config.dataset_type](data_config.dataset_config, stage='val')
     test_dataset = Registers.datasets[data_config.dataset_type](data_config.dataset_config, stage='test')
